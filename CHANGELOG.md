@@ -2,6 +2,16 @@
 
 Newest first. Each entry: what changed for you, why, and what you need to do.
 
+## 0.5.3 (2026-12-11)
+
+- **Status line: cancelled runs no longer leak spinning husks (Windows).** When Claude Code cancelled a slow statusline refresh it killed only the Git Bash that launched us. An MSYS fork intermediary kept our stdin pipe's write-end open, so the launcher blocked forever in a synchronous `readFileSync(0)` — before any timeout could run — while the orphaned bash polled the dead pipe at ~1 core. Found live: eight such husks, 12 hours old, ~7 cores. Fixes, layered so no single failure mode can strand a run:
+  - Statusline stdin is now read async with a 2 s deadline (like the waker's), so a cancelled run always proceeds to its bounded phase and exits.
+  - On timeout the wrapped command's whole tree is killed (`taskkill /T /F` on Windows; process-group kill elsewhere), and the promise resolves with what we have instead of waiting for a pipe-holding grandchild's `close`.
+  - Launcher v4 adds a cancel watchdog: parent-death poll plus an stdout EPIPE probe (the reliable signal once Claude's reader is gone), then takes its own tree down.
+  - `main()` flushes and returns; only the CLI entrypoint / generated launcher force-exit, so library callers are unaffected.
+- **Waker: warming off means done.** A session with warming switched off now exits its waker immediately instead of polling status + transcript reads every 20 s for its full 110-minute lifetime.
+- To do: update the plugin and `/reload-plugins`. Nothing to configure; no state or settings shape changes.
+
 ## 0.5.2 (2026-10-18)
 
 - **Background agents keep warm.** The idle cap and the idle ping cap no longer stop warming while a subagent, a background task or a background shell is running. The idle clock starts only once nothing is running. Before, an agent in the background that ran longer than the idle cap lost its warming while it was still running: the status line showed `warm paused (idle cap) (1 bg job)` and the cache went cold.
