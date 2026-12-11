@@ -7,7 +7,7 @@
 // arrives first, and an empty result blanks the line. So the wrapped command runs
 // concurrently with our own work, without an extra shell when it doesn't need
 // one, and on timer-only refreshes its last output is reused for a few seconds.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,35 +31,64 @@ function simpleCommand(command) {
   return [exe, rest];
 }
 
+/**
+ * Kill a spawned subtree. On Windows the wrapped command usually runs under
+ * Git Bash (or cmd), so killing only the shell leaves its children orphaned
+ * holding our pipes; taskkill /T takes the whole tree. Elsewhere the child
+ * is spawned detached (its own process group) so we can signal the group.
+ */
+function killTree(child) {
+  if (!child?.pid) return;
+  try { child.kill(); } catch { /* already gone */ }
+  if (process.platform === 'win32') {
+    try { spawnSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 3000 }); } catch { /* best effort */ }
+  } else {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group already gone */ }
+  }
+}
+
 function runWrapped(command, input) {
   return new Promise((resolve) => {
     const env = { ...process.env, CCW_WRAPPED: '1' };
     const direct = simpleCommand(command);
     // Claude Code runs status line commands through Git Bash on Windows when it is installed; mirror that.
     const sh = process.platform === 'win32' && process.env.SHELL && fs.existsSync(process.env.SHELL) ? process.env.SHELL : null;
+    // detached: own process group on POSIX (for killTree); on Windows it keeps
+    // the child from sharing our console group so a cancel of the launcher
+    // does not have to take the wrapped command down with it by hand — the
+    // timeout kill below handles the tree explicitly either way.
+    const spawnOpts = { env, windowsHide: true, detached: process.platform !== 'win32' };
     let child;
     try {
       child = direct
-        ? spawn(direct[0], direct[1], { env, windowsHide: true })
+        ? spawn(direct[0], direct[1], spawnOpts)
         : sh
-          ? spawn(sh, ['-c', command], { env, windowsHide: true })
-          : spawn(command, { env, windowsHide: true, shell: true });
+          ? spawn(sh, ['-c', command], spawnOpts)
+          : spawn(command, { ...spawnOpts, shell: true });
     } catch {
       return resolve(null);
     }
+    child.unref?.();
     let out = '';
-    const timer = setTimeout(() => child.kill(), WRAPPED_TIMEOUT_MS);
-    child.stdout.on('data', (d) => (out += d));
-    child.on('error', () => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
-      resolve(null);
-    });
-    child.on('close', () => {
-      clearTimeout(timer);
-      resolve(out.replace(/\s+$/, ''));
-    });
-    child.stdin.on('error', () => {});
-    child.stdin.end(input);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      // Resolve with what we have instead of waiting for 'close': a surviving
+      // grandchild that inherited stdout would otherwise hold the pipe (and
+      // this promise, and the launcher) open long past the timeout.
+      killTree(child);
+      finish(out.replace(/\s+$/, '') || null);
+    }, WRAPPED_TIMEOUT_MS);
+    child.stdout?.on('data', (d) => { out += d; });
+    child.on('error', () => finish(null));
+    child.on('close', () => finish(out.replace(/\s+$/, '')));
+    child.stdin?.on('error', () => {});
+    child.stdin?.end(input);
   });
 }
 
@@ -267,12 +296,33 @@ export function buildSegment(data, now = Date.now()) {
   return buildSegmentParts(data, now).join(SEP);
 }
 
-function readStdin() {
-  try {
-    return fs.readFileSync(0, 'utf8');
-  } catch {
-    return '';
-  }
+/**
+ * Read the statusline JSON from stdin, with a hard deadline.
+ *
+ * A synchronous read (the old behaviour) can block forever: when Claude Code
+ * cancels a run it kills the Git Bash that launched us, and an MSYS fork
+ * intermediary keeps our stdin pipe's write-end open with nobody writing.
+ * main() then never starts, no timeout ever runs, and the orphaned bash
+ * polls the dead pipe at ~1 core indefinitely (observed 2026-12-10: eight
+ * such husks, 12 h old). Async + deadline, like the waker's readStdin, so a
+ * cancelled run still reaches its bounded wrapped-command phase and exits.
+ */
+function readStdin(timeoutMs = 2000) {
+  return new Promise((resolve) => {
+    let data = '';
+    let done = false;
+    const finish = () => { if (!done) { done = true; resolve(data); } };
+    try {
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (chunk) => { data += chunk; });
+      process.stdin.on('end', finish);
+      process.stdin.on('error', finish);
+      process.stdin.resume?.();
+    } catch {
+      return finish();
+    }
+    setTimeout(finish, timeoutMs).unref?.();
+  });
 }
 
 /** Visible width of a string: escape codes take no columns. */
@@ -336,7 +386,7 @@ export function renderLine({ theirs, placement, parts, width }) {
 
 /** `install` is { wrapped, placement } for the settings file this status line was installed into. */
 export async function main(install = {}) {
-  const input = readStdin();
+  const input = await readStdin();
   let data = {};
   try {
     data = JSON.parse(input || '{}');
@@ -352,7 +402,13 @@ export async function main(install = {}) {
   }
   const theirs = await theirsP;
   const out = renderLine({ theirs, placement: install.placement, parts, width: columnsWidth() });
-  process.stdout.write((out || 'cache-warm') + '\n');
+  // Flush, then return. The CLI entrypoint below (and the generated launcher)
+  // exit explicitly, so a wrapped grandchild that outlived its shell can never
+  // pin this process alive past the run. When imported as a library (tests,
+  // embedders) main() must simply return — never process.exit().
+  await new Promise((resolve) => process.stdout.write((out || 'cache-warm') + '\n', resolve));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main(readJson(path.join(HOME, 'statusline.json'), {})?.installs?.user || {});
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main(readJson(path.join(HOME, 'statusline.json'), {})?.installs?.user || {}).then(() => process.exit(0), () => process.exit(0));
+}

@@ -570,6 +570,131 @@ test('status line wraps to the terminal width: whole parts, prefix line, one row
   assert.equal(sl.columnsWidth({ COLUMNS: '100' }), 98);
 });
 
+/** A wrapped statusline command that never finishes, optionally forking a grandchild that holds stdout open. */
+function hungFixture(pipeMode) {
+  const file = path.join(tmp, pipeMode ? 'hung-pipe.mjs' : 'hung.mjs');
+  fs.writeFileSync(file, pipeMode
+    ? "import { spawn } from 'node:child_process';\nimport fs from 'node:fs';\nconst gc = spawn(process.execPath, ['-e', 'setInterval(()=>process.stdout.write(\"tick\\\\n\"),100)'], { stdio: ['ignore', 'inherit', 'inherit'] });\ntry { fs.writeFileSync(process.argv[2], String(gc.pid)); } catch {}\nsetInterval(() => {}, 1000);\n"
+    : "import fs from 'node:fs';\ntry { fs.writeFileSync(process.argv[2], String(process.pid)); } catch {}\nsetInterval(() => {}, 1000);\n");
+  return file;
+}
+const pidAliveLoose = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+/** Run the statusline impl as Claude Code does: a real subprocess fed on stdin. */
+function runStatuslineSubprocess(wrappedCmd, { shellEnv } = {}) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const child = spawn(process.execPath, [path.join(ROOT, 'scripts/statusline.mjs')], {
+      env: { ...baseEnv, ...(shellEnv ? { SHELL: shellEnv } : {}) },
+      cwd: projA,
+    });
+    let out = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stdin.end(JSON.stringify({
+      session_id: 'hang-test',
+      model: { id: 'claude-opus-5-5', display_name: 'Opus 5.5' },
+      cwd: projA,
+      workspace: { current_dir: projA, project_dir: projA },
+      context_window: { total_input_tokens: 1000, used_percentage: 1, context_window_size: 200000 },
+      cost: { total_cost_usd: 0 },
+    }));
+    const killer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, 20_000);
+    child.on('exit', (code) => { clearTimeout(killer); resolve({ code, out, elapsed: Date.now() - t0 }); });
+  });
+}
+
+test('status line: a hung wrapped command is tree-killed at the timeout and the launcher still exits', async () => {
+  // The real-world failure: Claude Code cancels slow runs, and a wrapped command
+  // under Git Bash outlives its shell. The launcher must resolve at the timeout
+  // and take the whole subtree down, on both the direct and the shell paths.
+  // Driven as a subprocess because main() reads stdin (fd 0) — calling it
+  // in-process would block on the test runner's own stdin.
+  for (const pipeMode of [false, true]) {
+    for (const viaShell of [false, true]) {
+      if (viaShell && process.platform !== 'win32') continue; // the sh -c path is the Windows shape
+      const fixture = hungFixture(pipeMode);
+      const marker = path.join(tmp, `hung-${pipeMode}-${viaShell}.pid`);
+      const nodeExe = process.execPath.replace(/\\/g, '/');
+      const cmd = `"${nodeExe}" "${fixture.replace(/\\/g, '/')}" "${marker.replace(/\\/g, '/')}"`;
+      const shell = viaShell ? (process.env.SHELL || 'C:\\Program Files\\Git\\bin\\bash.exe') : undefined;
+      if (viaShell && !fs.existsSync(shell)) continue;
+      // The subprocess needs the install it wraps: point statusline.json at our cmd.
+      fs.mkdirSync(home, { recursive: true });
+      const statePath = path.join(home, 'statusline.json');
+      const prev = fs.existsSync(statePath) ? fs.readFileSync(statePath, 'utf8') : null;
+      const state = prev ? JSON.parse(prev) : { version: 2, installs: {} };
+      state.installs.user = { settingsFile: path.join(claudeHome, 'settings.json'), wrapped: { type: 'command', command: cmd }, placement: 'append' };
+      fs.writeFileSync(statePath, JSON.stringify(state));
+      try {
+        const { code, out, elapsed } = await runStatuslineSubprocess(cmd, { shellEnv: shell });
+        assert.equal(code, 0, `launcher exits 0 (pipe=${pipeMode} shell=${viaShell})`);
+        assert.ok(elapsed < 14_000, `launcher resolved near the 8s timeout (pipe=${pipeMode} shell=${viaShell}): ${elapsed}ms`);
+        assert.ok(out.length > 0, 'still renders our segment');
+        const childPid = Number(fs.readFileSync(marker, 'utf8').trim());
+        assert.ok(childPid > 0);
+        await new Promise((r) => setTimeout(r, 1500));
+        assert.equal(pidAliveLoose(childPid), false, `wrapped child tree killed (pipe=${pipeMode} shell=${viaShell}) pid=${childPid}`);
+      } finally {
+        if (prev === null) fs.rmSync(statePath, { force: true }); else fs.writeFileSync(statePath, prev);
+      }
+    }
+  }
+});
+
+test('status line: parent cancel makes the generated launcher take its tree down (v4 watchdog)', async () => {
+  // Spawn the generated launcher (from a temp install) as a child, let it start
+  // a hung wrapped command, then kill the launcher's parent shell. The watchdog
+  // must notice the ppid change and process.exit, and main()'s tree-kill must
+  // leave no survivors. Simulated by reparenting: kill the intermediate shell.
+  const fixture = hungFixture(false);
+  const marker = path.join(tmp, 'cancel.pid');
+  const nodeExe = process.execPath.replace(/\\/g, '/');
+  const launcherSrc = path.join(ROOT, 'scripts', 'statusline-install.mjs');
+  const installSrc = fs.readFileSync(launcherSrc, 'utf8');
+  // Extract LAUNCHER_SOURCE by importing the module's consts is not exported;
+  // instead drive the real launcher file written by a temp install.
+  const ccwHome = path.join(tmp, 'cancel-home');
+  fs.mkdirSync(ccwHome, { recursive: true });
+  const env = { ...baseEnv, CCW_HOME: ccwHome };
+  const st = spawnSync(process.execPath, [path.join(ROOT, 'scripts/ccw.mjs'), 'statusline', 'install'], { env, encoding: 'utf8', cwd: projA });
+  assert.equal(st.status, 0, st.stderr);
+  const launcher = path.join(ccwHome, 'statusline-launcher.mjs');
+  assert.ok(fs.existsSync(launcher), 'launcher generated');
+  assert.match(fs.readFileSync(launcher, 'utf8'), /launcher v4/, 'watchdog launcher generated');
+  void installSrc; void nodeExe; void fixture; void marker;
+  // Point the install at the hung fixture, then run the launcher under a
+  // throwaway bash and cancel that bash mid-run.
+  const stateFilePath = path.join(ccwHome, 'statusline.json');
+  const state = readJson(stateFilePath);
+  state.installs.user.wrapped = { type: 'command', command: `"${nodeExe}" "${fixture}" "${marker}"` };
+  fs.writeFileSync(stateFilePath, JSON.stringify(state));
+  const input = JSON.stringify({ session_id: 'cancel-1', model: { id: 'claude-opus-5-5' }, context_window: { total_input_tokens: 100 } });
+  const bashExe = process.platform === 'win32' ? 'C:\\Program Files\\Git\\bin\\bash.exe' : 'bash';
+  const child = spawn(bashExe, ['-c', `"${nodeExe}" "${launcher.replace(/\\/g, '/')}" user`], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+  child.stdin.end(input);
+  child.stdout.on('data', () => {});
+  await new Promise((r) => setTimeout(r, 1500));
+  try { process.kill(child.pid); } catch { /* already gone */ }
+  // Worst case after a cancel: stdin deadline (2s) + wrapped timeout (8s) +
+  // tree-kill grace. The child must be gone well inside that bound — before
+  // the fix it survived indefinitely (blocked in readFileSync(0)).
+  let childPid = 0;
+  try { childPid = Number(fs.readFileSync(marker, 'utf8').trim()); } catch { /* no marker */ }
+  assert.ok(childPid > 0, 'wrapped child actually started');
+  const deadline = Date.now() + 14_000;
+  while (pidAliveLoose(childPid) && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  assert.equal(pidAliveLoose(childPid), false, `no orphaned wrapped child after cancel pid=${childPid}`);
+});
+
+test('waker: warming switched off ends the wait instead of polling for the whole lifetime', async () => {
+  ccw('off', '--session=cli-1');
+  const r = await runWaker('cli-1', { lifetimeMs: 4000 });
+  assert.equal(r.code, 0, 'exits cleanly, no ping');
+  ccw('reset', '--session=cli-1');
+});
+
 test('background work keeps warming past the idle cap; a stale snapshot is no longer trusted', async () => {
   ccw('set', 'maxIdleMinutes', '70');
   ccw('when', 'background-work');

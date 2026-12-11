@@ -104,6 +104,10 @@ async function main() {
     lib.expireSelfTest(session, now);
 
     const { values: settings } = lib.resolveSettings({ session });
+    // Warming switched off for this session: nothing to wait for. The next Stop
+    // starts a fresh waker if it is turned back on. (Avoids polling
+    // computeStatus + transcript reads for the waker's whole lifetime.)
+    if (!settings.enabled) return finish('off');
     const st = lib.computeStatus({ settings, session, state: lib.loadState(id), usage: lib.readLastUsage(session.transcriptPath), now });
     if (lib.FINAL_STATUSES.has(st.status)) return finish(st.status);
 
